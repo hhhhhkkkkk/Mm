@@ -6,6 +6,7 @@ Agent endpoints (Bearer agent token):
   POST /cmd {type, params} -> {id}
   GET  /result?id=..&wait=25 -> {done, ok, result|error}
   GET  /messages?wait=25 -> {messages:[{kind,text,at}]} (drains)
+  POST /reply {text} -> shown as bubble beside the cat on the phone
   GET  /status -> {phone_last_seen, pending}
 Phone endpoints (Bearer phone token):
   GET  /phone/poll?wait=25 -> {command:{id,type,params}|null}
@@ -28,6 +29,7 @@ cond = threading.Condition()
 commands = []          # pending for phone
 results = {}           # id -> {ok, result|error, at}
 messages = []          # user orders from phone
+replies = []           # Muse49 text replies shown on phone
 phone_last_seen = 0.0
 
 
@@ -79,11 +81,12 @@ class Handler(BaseHTTPRequestHandler):
             deadline = now() + wait
             with cond:
                 phone_last_seen = now()
-                while not commands and now() < deadline:
+                while not commands and not replies and now() < deadline:
                     cond.wait(timeout=max(0.1, deadline - now()))
                     phone_last_seen = now()
                 cmd = commands.pop(0) if commands else None
-            return self.send_json(200, {"command": cmd})
+                reply = replies.pop(0) if replies else None
+            return self.send_json(200, {"command": cmd, "reply": reply})
         if not self.auth(AGENT, AGENT_HASH):
             return self.send_json(401, {"error": "unauthorized"})
         if u.path == "/status":
@@ -92,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
                     "phone_last_seen": phone_last_seen or None,
                     "phone_online": bool(phone_last_seen and now() - phone_last_seen < 40),
                     "pending": len(commands),
-                    "messages_waiting": len(messages),
+                    "messages_waiting": len(messages), "replies_waiting": len(replies),
                 })
         if u.path == "/result":
             cid = q.get("id", [""])[0]
@@ -152,6 +155,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(404, {"error": "not found"})
         if not self.auth(AGENT, AGENT_HASH):
             return self.send_json(401, {"error": "unauthorized"})
+        if u.path == "/reply":
+            text = str(data.get("text", "")).strip()[:2000]
+            if not text:
+                return self.send_json(400, {"error": "text required"})
+            with cond:
+                replies.append({"text": text, "at": now()})
+                cond.notify_all()
+            return self.send_json(200, {"ok": True})
         if u.path == "/cmd":
             ctype = str(data.get("type", ""))
             if ctype not in COMMAND_TYPES:

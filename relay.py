@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Muse Control relay: Muse49 <-> phone command queue. Stdlib only.
+
+Env: RELAY_AGENT_TOKEN, RELAY_PHONE_TOKEN, PORT (default 8765).
+Agent endpoints (Bearer agent token):
+  POST /cmd {type, params} -> {id}
+  GET  /result?id=..&wait=25 -> {done, ok, result|error}
+  GET  /messages?wait=25 -> {messages:[{kind,text,at}]} (drains)
+  GET  /status -> {phone_last_seen, pending}
+Phone endpoints (Bearer phone token):
+  GET  /phone/poll?wait=25 -> {command:{id,type,params}|null}
+  POST /phone/result {id, ok, result|error}
+  POST /phone/message {kind, text}
+GET /health -> {ok:true}
+"""
+import json, os, secrets, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+AGENT = os.environ.get("RELAY_AGENT_TOKEN", "")
+PHONE = os.environ.get("RELAY_PHONE_TOKEN", "")
+COMMAND_TYPES = {"screen", "tap", "swipe", "type", "key", "open_app", "status", "screen_tree", "tap_text"}
+
+cond = threading.Condition()
+commands = []          # pending for phone
+results = {}           # id -> {ok, result|error, at}
+messages = []          # user orders from phone
+phone_last_seen = 0.0
+
+
+def now():
+    return time.time()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def auth(self, token):
+        given = self.headers.get("Authorization", "")
+        return bool(token) and secrets.compare_digest(given, "Bearer " + token)
+
+    def body_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 2_000_000:
+            raise ValueError("body too large")
+        raw = self.rfile.read(length) if length else b"{}"
+        return json.loads(raw.decode() or "{}")
+
+    def do_GET(self):
+        global phone_last_seen
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        wait = min(30.0, max(0.0, float(q.get("wait", ["0"])[0] or 0)))
+        if u.path == "/health":
+            return self.send_json(200, {"ok": True})
+        if u.path == "/phone/poll":
+            if not self.auth(PHONE):
+                return self.send_json(401, {"error": "unauthorized"})
+            deadline = now() + wait
+            with cond:
+                phone_last_seen = now()
+                while not commands and now() < deadline:
+                    cond.wait(timeout=max(0.1, deadline - now()))
+                    phone_last_seen = now()
+                cmd = commands.pop(0) if commands else None
+            return self.send_json(200, {"command": cmd})
+        if not self.auth(AGENT):
+            return self.send_json(401, {"error": "unauthorized"})
+        if u.path == "/status":
+            with cond:
+                return self.send_json(200, {
+                    "phone_last_seen": phone_last_seen or None,
+                    "phone_online": bool(phone_last_seen and now() - phone_last_seen < 40),
+                    "pending": len(commands),
+                    "messages_waiting": len(messages),
+                })
+        if u.path == "/result":
+            cid = q.get("id", [""])[0]
+            deadline = now() + wait
+            with cond:
+                while cid not in results and now() < deadline:
+                    cond.wait(timeout=max(0.1, deadline - now()))
+                r = results.get(cid)
+            if r is None:
+                return self.send_json(200, {"done": False})
+            return self.send_json(200, {"done": True, **r})
+        if u.path == "/messages":
+            deadline = now() + wait
+            with cond:
+                while not messages and now() < deadline:
+                    cond.wait(timeout=max(0.1, deadline - now()))
+                out = messages[:]
+                messages.clear()
+            return self.send_json(200, {"messages": out})
+        return self.send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        global phone_last_seen
+        u = urlparse(self.path)
+        try:
+            data = self.body_json()
+        except Exception:
+            return self.send_json(400, {"error": "bad json"})
+        if u.path.startswith("/phone/"):
+            if not self.auth(PHONE):
+                return self.send_json(401, {"error": "unauthorized"})
+            with cond:
+                phone_last_seen = now()
+                if u.path == "/phone/result":
+                    cid = str(data.get("id", ""))
+                    if not cid:
+                        return self.send_json(400, {"error": "id required"})
+                    results[cid] = {
+                        "ok": bool(data.get("ok")),
+                        "result": data.get("result"),
+                        "error": data.get("error"),
+                        "at": now(),
+                    }
+                    # keep memory bounded
+                    while len(results) > 50:
+                        results.pop(next(iter(results)))
+                    cond.notify_all()
+                    return self.send_json(200, {"ok": True})
+                if u.path == "/phone/message":
+                    text = str(data.get("text", "")).strip()[:4000]
+                    if not text:
+                        return self.send_json(400, {"error": "text required"})
+                    messages.append({"kind": str(data.get("kind", "type"))[:20],
+                                     "text": text, "at": now()})
+                    cond.notify_all()
+                    return self.send_json(200, {"ok": True})
+            return self.send_json(404, {"error": "not found"})
+        if not self.auth(AGENT):
+            return self.send_json(401, {"error": "unauthorized"})
+        if u.path == "/cmd":
+            ctype = str(data.get("type", ""))
+            if ctype not in COMMAND_TYPES:
+                return self.send_json(400, {"error": "bad type"})
+            params = data.get("params") or {}
+            if not isinstance(params, dict):
+                return self.send_json(400, {"error": "params must be object"})
+            cid = secrets.token_hex(8)
+            with cond:
+                commands.append({"id": cid, "type": ctype, "params": params, "at": now()})
+                cond.notify_all()
+            return self.send_json(200, {"id": cid})
+        return self.send_json(404, {"error": "not found"})
+
+
+if __name__ == "__main__":
+    if not AGENT or not PHONE:
+        raise SystemExit("RELAY_AGENT_TOKEN and RELAY_PHONE_TOKEN are required")
+    port = int(os.environ.get("PORT", "8765"))
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

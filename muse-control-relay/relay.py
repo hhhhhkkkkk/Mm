@@ -13,12 +13,15 @@ Phone endpoints (Bearer phone token):
   POST /phone/message {kind, text}
 GET /health -> {ok:true}
 """
-import json, os, secrets, threading, time
+import hashlib, json, os, secrets, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 AGENT = os.environ.get("RELAY_AGENT_TOKEN", "")
 PHONE = os.environ.get("RELAY_PHONE_TOKEN", "")
+# SHA256 hashes of the default tokens, so the relay also works without env.
+AGENT_HASH = "dadff32bbf2c1f9271356776d2fc3059c102ac534bf2868d9a9ac04860251a7b"
+PHONE_HASH = "bc01b51083234caeec3802727f450b75ece0d0a239e97418f57179180c1722b8"
 COMMAND_TYPES = {"screen", "tap", "swipe", "type", "key", "open_app", "status", "screen_tree", "tap_text"}
 
 cond = threading.Condition()
@@ -46,9 +49,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def auth(self, token):
+    def auth(self, token, token_hash=""):
         given = self.headers.get("Authorization", "")
-        return bool(token) and secrets.compare_digest(given, "Bearer " + token)
+        if not given.startswith("Bearer "):
+            return False
+        presented = given[7:]
+        if token:  # env token takes priority
+            return secrets.compare_digest(presented, token)
+        digest = hashlib.sha256(presented.encode()).hexdigest()
+        return bool(token_hash) and secrets.compare_digest(digest, token_hash)
 
     def body_json(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -65,7 +74,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/health":
             return self.send_json(200, {"ok": True})
         if u.path == "/phone/poll":
-            if not self.auth(PHONE):
+            if not self.auth(PHONE, PHONE_HASH):
                 return self.send_json(401, {"error": "unauthorized"})
             deadline = now() + wait
             with cond:
@@ -75,7 +84,7 @@ class Handler(BaseHTTPRequestHandler):
                     phone_last_seen = now()
                 cmd = commands.pop(0) if commands else None
             return self.send_json(200, {"command": cmd})
-        if not self.auth(AGENT):
+        if not self.auth(AGENT, AGENT_HASH):
             return self.send_json(401, {"error": "unauthorized"})
         if u.path == "/status":
             with cond:
@@ -113,7 +122,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self.send_json(400, {"error": "bad json"})
         if u.path.startswith("/phone/"):
-            if not self.auth(PHONE):
+            if not self.auth(PHONE, PHONE_HASH):
                 return self.send_json(401, {"error": "unauthorized"})
             with cond:
                 phone_last_seen = now()
@@ -141,7 +150,7 @@ class Handler(BaseHTTPRequestHandler):
                     cond.notify_all()
                     return self.send_json(200, {"ok": True})
             return self.send_json(404, {"error": "not found"})
-        if not self.auth(AGENT):
+        if not self.auth(AGENT, AGENT_HASH):
             return self.send_json(401, {"error": "unauthorized"})
         if u.path == "/cmd":
             ctype = str(data.get("type", ""))
@@ -159,7 +168,5 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    if not AGENT or not PHONE:
-        raise SystemExit("RELAY_AGENT_TOKEN and RELAY_PHONE_TOKEN are required")
     port = int(os.environ.get("PORT", "8765"))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

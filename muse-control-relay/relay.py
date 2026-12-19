@@ -39,6 +39,7 @@ def now():
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    wbufsize = 0
 
     def log_message(self, *a):
         pass
@@ -81,12 +82,22 @@ class Handler(BaseHTTPRequestHandler):
             deadline = now() + wait
             with cond:
                 phone_last_seen = now()
-                while not commands and not replies and now() < deadline:
+                while not commands and now() < deadline:
                     cond.wait(timeout=max(0.1, deadline - now()))
                     phone_last_seen = now()
                 cmd = commands.pop(0) if commands else None
+            return self.send_json(200, {"command": cmd})
+        if u.path == "/phone/reply-poll":
+            if not self.auth(PHONE, PHONE_HASH):
+                return self.send_json(401, {"error": "unauthorized"})
+            deadline = now() + wait
+            with cond:
+                phone_last_seen = now()
+                while not replies and now() < deadline:
+                    cond.wait(timeout=max(0.1, deadline - now()))
+                    phone_last_seen = now()
                 reply = replies.pop(0) if replies else None
-            return self.send_json(200, {"command": cmd, "reply": reply})
+            return self.send_json(200, {"reply": reply})
         if not self.auth(AGENT, AGENT_HASH):
             return self.send_json(401, {"error": "unauthorized"})
         if u.path == "/status":

@@ -7,11 +7,13 @@ Agent endpoints (Bearer agent token):
   GET  /result?id=..&wait=25 -> {done, ok, result|error}
   GET  /messages?wait=25 -> {messages:[{kind,text,at}]} (drains)
   POST /reply {text} -> shown as bubble beside the cat on the phone
+  GET  /frame -> latest live frame {seq, age_ms, data_base64, ...} or 404
   GET  /status -> {phone_last_seen, pending}
 Phone endpoints (Bearer phone token):
   GET  /phone/poll?wait=25 -> {command:{id,type,params}|null}
   POST /phone/result {id, ok, result|error}
   POST /phone/message {kind, text}
+  POST /phone/frame {data_base64, image_width, ...} (live frame, changed only)
 GET /health -> {ok:true}
 """
 import hashlib, json, os, secrets, threading, time
@@ -31,6 +33,8 @@ results = {}           # id -> {ok, result|error, at}
 messages = []          # user orders from phone
 replies = []           # Muse49 text replies shown on phone
 phone_last_seen = 0.0
+latest_frame = None    # {seq, received_at, ...frame fields}
+frame_seq = 0
 
 
 def now():
@@ -107,7 +111,16 @@ class Handler(BaseHTTPRequestHandler):
                     "phone_online": bool(phone_last_seen and now() - phone_last_seen < 40),
                     "pending": len(commands),
                     "messages_waiting": len(messages), "replies_waiting": len(replies),
+                    "frame_seq": frame_seq,
+                    "frame_age_ms": int((now() - latest_frame["received_at"]) * 1000)
+                        if latest_frame else None,
                 })
+        if u.path == "/frame":
+            with cond:
+                f = latest_frame
+            if not f:
+                return self.send_json(404, {"error": "no frame yet"})
+            return self.send_json(200, {**f, "age_ms": int((now() - f["received_at"]) * 1000)})
         if u.path == "/result":
             cid = q.get("id", [""])[0]
             deadline = now() + wait
@@ -129,7 +142,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
-        global phone_last_seen
+        global phone_last_seen, latest_frame, frame_seq
         u = urlparse(self.path)
         try:
             data = self.body_json()
@@ -155,6 +168,26 @@ class Handler(BaseHTTPRequestHandler):
                         results.pop(next(iter(results)))
                     cond.notify_all()
                     return self.send_json(200, {"ok": True})
+                if u.path == "/phone/frame":
+                    if data.get("blocked"):
+                        latest_frame = None
+                        return self.send_json(200, {"ok": True, "blocked": True})
+                    b64 = str(data.get("data_base64", ""))
+                    if not b64 or len(b64) > 400_000:
+                        return self.send_json(400, {"error": "bad frame"})
+                    frame_seq += 1
+                    latest_frame = {
+                        "seq": frame_seq, "received_at": now(),
+                        "format": "jpeg-base64", "mime_type": "image/jpeg",
+                        "data_base64": b64,
+                        "image_width": data.get("image_width"),
+                        "image_height": data.get("image_height"),
+                        "screen_width": data.get("screen_width"),
+                        "screen_height": data.get("screen_height"),
+                        "package": str(data.get("package", ""))[:200],
+                        "coordinate_space": "0..1000",
+                    }
+                    return self.send_json(200, {"ok": True, "seq": frame_seq})
                 if u.path == "/phone/message":
                     text = str(data.get("text", "")).strip()[:4000]
                     if not text:
